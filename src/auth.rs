@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Launch authentication parsing, EdDSA Sandbox JWT verification,
+//! Launch authentication parsing, `EdDSA` Sandbox JWT verification,
 //! provisioning evidence digests, and ephemeral TLS 1.3 (ALPN h2) server certs.
 
 use std::sync::Arc;
@@ -46,7 +46,7 @@ pub struct VerifiedSandboxClaims {
     pub component: String,
 }
 
-/// Compute OpenShell's `ProvisioningEvidence.evidence_digest`:
+/// Compute `OpenShell`'s `ProvisioningEvidence.evidence_digest`:
 /// `hex_lower(SHA256(u64_be(len(generation)) || generation || native_evidence))`.
 pub fn compute_provisioning_evidence_digest(generation: &str, native_evidence: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -56,7 +56,7 @@ pub fn compute_provisioning_evidence_digest(generation: &str, native_evidence: &
     hex::encode(hasher.finalize())
 }
 
-/// Verify an EdDSA `openshell-sandbox-session+jwt` bearer token against the
+/// Verify an `EdDSA` `openshell-sandbox-session+jwt` bearer token against the
 /// provisioned gateway verification keys.
 pub fn verify_sandbox_jwt(
     token: &str,
@@ -73,10 +73,10 @@ pub fn verify_sandbox_jwt(
         bail!("unexpected JWT typ: {:?}", header.typ);
     }
 
-    let candidate_keys: Vec<&VerificationKeyRecord> = match header.kid.as_deref() {
-        Some(kid) => keys.iter().filter(|k| k.key_id == kid).collect(),
-        None => keys.iter().collect(),
-    };
+    let candidate_keys: Vec<&VerificationKeyRecord> = header.kid.as_deref().map_or_else(
+        || keys.iter().collect(),
+        |kid| keys.iter().filter(|k| k.key_id == kid).collect(),
+    );
     if candidate_keys.is_empty() {
         bail!("no matching verification key for kid={:?}", header.kid);
     }
@@ -177,9 +177,9 @@ impl EphemeralTlsBundle {
         let key_der = PrivateKeyDer::from_pem_slice(server_key.serialize_pem().as_bytes())
             .context("parse server key DER")?;
 
-        let mut server_config = ServerConfig::builder_with_provider(
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-        )
+        let mut server_config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("select TLS 1.3")?
         .with_no_client_auth()

@@ -2,7 +2,7 @@
 
 //! In-sandbox loopback HTTP/CONNECT capture proxy.
 //!
-//! Because OpenShell does not start a supervisor CONNECT listener for registered
+//! Because `OpenShell` does not start a supervisor CONNECT listener for registered
 //! external isolation backends, the backend runs a loopback capture proxy that
 //! Seatbelt permits as the sole network exit, resolves hostnames via the
 //! supervisor's `Mediate` DNS stream, and hands each connection to the
@@ -42,6 +42,15 @@ pub struct PendingDnsQuery {
     pub reply_tx: oneshot::Sender<DnsResponse>,
 }
 
+/// Dial a TCP stream and disable Nagle's algorithm (`TCP_NODELAY`), matching
+/// `OpenShell`'s `connect_tcp_nodelay_best_effort` convention.
+#[allow(clippy::disallowed_methods)]
+pub async fn connect_tcp_nodelay_best_effort(addr: &str) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr).await?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 /// Handle to a running loopback capture proxy for one boundary.
 pub struct CaptureProxy {
     pub port: u16,
@@ -60,7 +69,7 @@ impl CaptureProxy {
     pub async fn start(
         network_tx: mpsc::Sender<PendingNetworkConnection>,
         dns_tx: mpsc::Sender<PendingDnsQuery>,
-        identity_fn: Arc<dyn Fn() -> BinaryIdentity + Send + Sync>,
+        identity_fn: Arc<dyn Fn(SocketAddr) -> BinaryIdentity + Send + Sync>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
@@ -73,14 +82,14 @@ impl CaptureProxy {
                     _ = &mut shutdown_rx => break,
                     accepted = listener.accept() => {
                         match accepted {
-                            Ok((stream, _peer)) => {
+                            Ok((stream, peer)) => {
                                 let _ = stream.set_nodelay(true);
                                 let net_tx = network_tx.clone();
                                 let dns_tx = dns_tx.clone();
                                 let id_fn = Arc::clone(&identity_fn);
                                 let dns_id = Arc::clone(&next_dns_id);
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_client(stream, net_tx, dns_tx, id_fn, dns_id).await {
+                                    if let Err(err) = handle_client(stream, peer, net_tx, dns_tx, id_fn, dns_id).await {
                                         debug!("capture proxy connection ended: {err}");
                                     }
                                 });
@@ -104,9 +113,10 @@ impl CaptureProxy {
 
 async fn handle_client(
     mut stream: TcpStream,
+    peer: SocketAddr,
     network_tx: mpsc::Sender<PendingNetworkConnection>,
     dns_tx: mpsc::Sender<PendingDnsQuery>,
-    identity_fn: Arc<dyn Fn() -> BinaryIdentity + Send + Sync>,
+    identity_fn: Arc<dyn Fn(SocketAddr) -> BinaryIdentity + Send + Sync>,
     next_dns_id: Arc<AtomicU64>,
 ) -> Result<(), String> {
     let mut header_buf = Vec::with_capacity(2048);
@@ -148,7 +158,7 @@ async fn handle_client(
         (h, p, rewritten)
     };
 
-    let identity = identity_fn();
+    let identity = identity_fn(peer);
 
     // Resolve hostnames through supervisor Mediate DNS to get synthetic IP.
     let dest_ip = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -296,7 +306,9 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
 
 fn rewrite_http_request(head: &str, trailing: &[u8]) -> Result<(String, u16, Vec<u8>), String> {
     let mut lines = head.lines();
-    let first = lines.next().ok_or_else(|| "empty HTTP request".to_string())?;
+    let first = lines
+        .next()
+        .ok_or_else(|| "empty HTTP request".to_string())?;
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
@@ -316,12 +328,11 @@ fn rewrite_http_request(head: &str, trailing: &[u8]) -> Result<(String, u16, Vec
         if line.is_empty() {
             continue;
         }
-        if let Some((k, _)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("proxy-connection")
-                || k.eq_ignore_ascii_case("proxy-authorization")
-            {
-                continue;
-            }
+        if let Some((k, _)) = line.split_once(':')
+            && (k.eq_ignore_ascii_case("proxy-connection")
+                || k.eq_ignore_ascii_case("proxy-authorization"))
+        {
+            continue;
         }
         out.push_str(line);
         out.push_str("\r\n");
@@ -425,7 +436,7 @@ mod tests {
         assert_eq!(&q[0..2], &[0x12, 0x34]);
 
         // Append a synthetic A answer for 198.18.0.42 using compression pointer 0xc00c.
-        let mut resp = q.clone();
+        let mut resp = q;
         resp[2] = 0x81; // QR=1, RD=1
         resp[3] = 0x80; // RA=1
         resp[7] = 1; // ANCOUNT=1

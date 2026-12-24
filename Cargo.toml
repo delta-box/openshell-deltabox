@@ -19,6 +19,7 @@ jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_r
 libc = "0.2"
 prost = "0.14"
 prost-types = "0.14"
+russh-sftp = "3.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 serde = { version = "1", features = ["derive"] }
@@ -40,3 +41,39 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints.rust]
+unsafe_code = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+significant_drop_tightening = "allow"
+missing_const_for_fn = "allow"
+too_many_lines = "allow"
+needless_pass_by_value = "allow"
+ref_option = "allow"
+missing_fields_in_debug = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.release]
+strip = true

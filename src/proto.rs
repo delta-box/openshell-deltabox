@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#![allow(clippy::all, dead_code, unused_qualifications)]
+#![allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    dead_code,
+    unused_qualifications
+)]
 
 pub mod openshell {
     pub mod options {

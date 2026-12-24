@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! macOS Seatbelt (`sandbox-exec`) profile generator for OpenShell policies.
+//! macOS Seatbelt (`sandbox-exec`) profile generator for `OpenShell` policies.
 //!
-//! Translates OpenShell `SandboxPolicy` (filesystem read_only/read_write,
+//! Translates `OpenShell` `SandboxPolicy` (filesystem `read_only/read_write`,
 //! workdir, and network mode) into a deny-by-default Seatbelt profile.
 
 use std::collections::BTreeSet;
@@ -39,8 +39,8 @@ pub struct SeatbeltInput {
     pub ca_bundle_path: Option<PathBuf>,
 }
 
-/// Build a deny-by-default macOS Seatbelt profile from an OpenShell `SandboxPolicy`.
-pub fn build_profile(policy: &SandboxPolicy, input: &SeatbeltInput) -> Result<String, String> {
+/// Build a deny-by-default macOS Seatbelt profile from an `OpenShell` `SandboxPolicy`.
+pub fn build_profile(policy: &SandboxPolicy, input: &SeatbeltInput) -> String {
     let mut lines = vec![
         "(version 1)".to_string(),
         "(deny default)".to_string(),
@@ -182,7 +182,7 @@ pub fn build_profile(policy: &SandboxPolicy, input: &SeatbeltInput) -> Result<St
         }
     }
 
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 fn resolve_policy_path(raw: &str, workdir: &Path) -> Option<PathBuf> {
@@ -271,7 +271,7 @@ mod tests {
             capture_proxy_port: Some(45678),
             ca_bundle_path: None,
         };
-        let profile = build_profile(&policy, &input).unwrap();
+        let profile = build_profile(&policy, &input);
         assert!(profile.contains("(deny default)"));
         assert!(profile.contains("(allow network-outbound (remote ip \"localhost:45678\"))"));
         assert!(!profile.contains("(allow network*)"));
@@ -299,7 +299,7 @@ mod tests {
             capture_proxy_port: Some(45678),
             ca_bundle_path: None,
         };
-        let profile = build_profile(&policy, &input).unwrap();
+        let profile = build_profile(&policy, &input);
         assert!(!profile.contains("allow network"));
     }
 }

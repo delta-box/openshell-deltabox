@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! External OpenShell `ComputeDriver` gRPC server (over Unix domain socket)
+//! External `OpenShell` `ComputeDriver` gRPC server (over Unix domain socket)
 //! for macOS host-native Seatbelt sandboxes.
 
 use std::collections::HashMap;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use futures_core::Stream;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::UnixListener;
 use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
@@ -30,14 +30,14 @@ use crate::proto::openshell::compute::v1::compute_driver_server::{
 use crate::proto::openshell::compute::v1::{
     AuthenticateSandboxRequest, AuthenticateSandboxResponse, CreateSandboxRequest,
     CreateSandboxResponse, DeleteSandboxRequest, DeleteSandboxResponse, DeleteWorkspaceRequest,
-    DeleteWorkspaceResponse, DriverCondition, DriverSandbox, DriverSandboxStatus,
-    EnsureWorkspaceRequest, EnsureWorkspaceResponse, GetCapabilitiesRequest,
-    GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse, ListSandboxesRequest,
-    ListSandboxesResponse, ResourceCapabilities, StartSandboxRequest, StartSandboxResponse,
-    StopSandboxRequest, StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
+    DeleteWorkspaceResponse, DriverCondition, DriverResourceRequirements, DriverSandbox,
+    DriverSandboxSpec, DriverSandboxStatus, DriverSandboxTemplate, EnsureWorkspaceRequest,
+    EnsureWorkspaceResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest,
+    GetSandboxResponse, ListSandboxesRequest, ListSandboxesResponse, MemoryResourceCapabilities,
+    ResourceCapabilities, StartSandboxRequest, StartSandboxResponse, StopSandboxRequest,
+    StopSandboxResponse, SuspendSandboxRequest, SuspendSandboxResponse,
     ValidateSandboxCreateRequest, ValidateSandboxCreateResponse, WatchSandboxesDeletedEvent,
-    WatchSandboxesEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent,
-    watch_sandboxes_event,
+    WatchSandboxesEvent, WatchSandboxesRequest, WatchSandboxesSandboxEvent, watch_sandboxes_event,
 };
 use crate::proto::openshell::extension::v1::{PeerMetadata, ProtocolVersion};
 use crate::proto::openshell::sandbox::protocol::v1::ResolvedWorkloadIdentity as ProtoWorkloadIdentity;
@@ -67,15 +67,35 @@ struct ManagedSandbox {
     sandbox: DriverSandbox,
     runtime_identity: String,
     sandbox_dir: PathBuf,
+    short_sock_dir: PathBuf,
     supervisor_child: Option<Child>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSandbox {
+    id: String,
+    name: String,
+    namespace: String,
+    workspace: String,
+    runtime_identity: String,
+    instance_id: String,
+    command: Vec<String>,
+    tty: bool,
+    await_main_process_attachment: bool,
+    log_level: String,
+    memory_limit: String,
+    supervisor_pid: Option<u32>,
 }
 
 impl ManagedSandbox {
     fn stop_supervisor(&mut self) {
         if let Some(mut child) = self.supervisor_child.take() {
-            let pid = child.id() as i32;
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
+            if let Ok(pid) = i32::try_from(child.id()) {
+                #[allow(unsafe_code)]
+                // SAFETY: `pid` is a valid positive PID of a child process owned by this process.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
             }
             for _ in 0..20 {
                 if let Ok(Some(_)) = child.try_wait() {
@@ -85,6 +105,40 @@ impl ManagedSandbox {
             }
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+
+    fn persist(&self) {
+        let spec = self.sandbox.spec.as_ref();
+        let memory_limit = spec
+            .and_then(|s| s.template.as_ref())
+            .and_then(|t| t.resources.as_ref())
+            .map(|r| r.memory_limit.clone())
+            .unwrap_or_default();
+        let record = PersistedSandbox {
+            id: self.sandbox.id.clone(),
+            name: self.sandbox.name.clone(),
+            namespace: self.sandbox.namespace.clone(),
+            workspace: self.sandbox.workspace.clone(),
+            runtime_identity: self.runtime_identity.clone(),
+            instance_id: self
+                .sandbox
+                .status
+                .as_ref()
+                .map(|s| s.instance_id.clone())
+                .unwrap_or_default(),
+            command: spec.map(|s| s.command.clone()).unwrap_or_default(),
+            tty: spec.is_some_and(|s| s.tty),
+            await_main_process_attachment: spec.is_some_and(|s| s.await_main_process_attachment),
+            log_level: spec.map(|s| s.log_level.clone()).unwrap_or_default(),
+            memory_limit,
+            supervisor_pid: self.supervisor_child.as_ref().map(Child::id),
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+            let path = self.sandbox_dir.join("sandbox.json");
+            if let Err(err) = write_private_file(&path, &bytes) {
+                warn!(sandbox_id = %self.sandbox.id, error = %err, "failed to persist sandbox.json");
+            }
         }
     }
 }
@@ -104,16 +158,25 @@ pub struct DeltaboxComputeDriver {
 }
 
 impl DeltaboxComputeDriver {
+    #[must_use]
     pub fn new(config: ComputeDriverConfig, registry: BoundaryRegistry) -> Self {
         let (events_tx, _) = broadcast::channel(256);
+        let initial = load_persisted_sandboxes(&config.state_dir);
+        if !initial.is_empty() {
+            info!(
+                count = initial.len(),
+                "loaded persisted deltabox sandbox records"
+            );
+        }
         Self {
             config,
             registry,
-            sandboxes: Arc::new(RwLock::new(HashMap::new())),
+            sandboxes: Arc::new(RwLock::new(initial)),
             events_tx,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn launch_generation(
         &self,
         sandbox_id: &str,
@@ -124,8 +187,9 @@ impl DeltaboxComputeDriver {
         tty: bool,
         await_attachment: bool,
         log_level: &str,
+        memory_limit_bytes: Option<u64>,
         isolation_backend_socket: Option<PathBuf>,
-    ) -> Result<(String, Child), Status> {
+    ) -> Result<(String, PathBuf, Child), Status> {
         if launch_auth_bytes.is_empty() {
             return Err(Status::invalid_argument(
                 "launch_authentication is required (enable gateway JWT signing)",
@@ -153,8 +217,9 @@ impl DeltaboxComputeDriver {
         let control_dir = control_dir.canonicalize().unwrap_or(control_dir);
         let proxy_tls_dir = proxy_tls_dir.canonicalize().unwrap_or(proxy_tls_dir);
 
-        let uid = unsafe { libc::geteuid() };
-        let gid = unsafe { libc::getegid() };
+        #[allow(unsafe_code)]
+        // SAFETY: `geteuid` and `getegid` are thread-safe POSIX syscalls with no preconditions.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         if uid == 0 || gid == 0 {
             return Err(Status::failed_precondition(
                 "refusing to run deltabox workload as uid/gid 0",
@@ -169,8 +234,8 @@ impl DeltaboxComputeDriver {
         let resource_digest =
             compute_provisioning_evidence_digest("macos-host", b"seatbelt-host-runtime");
         let boundary_id = format!("dbx-{}", Uuid::new_v4().simple());
-        let driver_descriptor = format!("deltabox:{sandbox_id}:{generation}:{session_id}")
-            .into_bytes();
+        let driver_descriptor =
+            format!("deltabox:{sandbox_id}:{generation}:{session_id}").into_bytes();
 
         let proto_identity = ProtoWorkloadIdentity {
             uid,
@@ -180,8 +245,8 @@ impl DeltaboxComputeDriver {
             resource_digest: resource_digest.clone(),
         };
 
-        let iso_socket = isolation_backend_socket
-            .unwrap_or_else(|| self.config.isolation_socket_path.clone());
+        let iso_socket =
+            isolation_backend_socket.unwrap_or_else(|| self.config.isolation_socket_path.clone());
 
         let short_id = &sandbox_id[..sandbox_id.len().min(12)];
         let short_sock_dir = PathBuf::from(format!("/tmp/dbx-{uid}/{short_id}"));
@@ -213,6 +278,7 @@ impl DeltaboxComputeDriver {
                 evidence_digest: evidence_digest.clone(),
                 resource_claims: HashMap::new(),
                 workload_identity: proto_identity,
+                memory_limit_bytes,
             })
             .await;
 
@@ -231,84 +297,40 @@ impl DeltaboxComputeDriver {
         )?;
         write_private_file(&descriptor_file, &driver_descriptor)?;
 
-        #[derive(Serialize)]
-        struct BackendsFile<'a> {
-            backends: Vec<BackendEntry<'a>>,
-        }
-        #[derive(Serialize)]
-        struct BackendEntry<'a> {
-            name: &'a str,
-            endpoint: UnixEndpoint<'a>,
-        }
-        #[derive(Serialize)]
-        struct UnixEndpoint<'a> {
-            kind: &'a str,
-            socket_path: &'a Path,
-        }
-        let backends_json = serde_json::to_vec(&BackendsFile {
-            backends: vec![BackendEntry {
-                name: BACKEND_NAME,
-                endpoint: UnixEndpoint {
-                    kind: "unix",
-                    socket_path: &iso_socket,
+        let backends_json = serde_json::to_vec(&serde_json::json!({
+            "backends": [{
+                "name": BACKEND_NAME,
+                "endpoint": {
+                    "kind": "unix",
+                    "socket_path": iso_socket,
                 },
             }],
-        })
+        }))
         .map_err(|e| Status::internal(format!("serialize isolation-backends: {e}")))?;
         write_private_file(&backends_file, &backends_json)?;
 
-        #[derive(Serialize)]
-        struct DelegatedLaunchJson<'a> {
-            backend_name: &'a str,
-            sandbox_id: &'a str,
-            generation: &'a str,
-            session_id: &'a str,
-            workload_identity: WorkloadIdentityJson<'a>,
-            tls: TlsClientJson<'a>,
-            resource_claims: HashMap<String, String>,
-            provisioning_evidence: ProvisioningEvidenceJson<'a>,
-        }
-        #[derive(Serialize)]
-        struct WorkloadIdentityJson<'a> {
-            uid: u32,
-            gid: u32,
-            supplementary_gids: Vec<u32>,
-            source: &'a str,
-            resource_digest: &'a str,
-        }
-        #[derive(Serialize)]
-        struct TlsClientJson<'a> {
-            server_name: &'a str,
-            trust_anchor_pem: &'a str,
-        }
-        #[derive(Serialize)]
-        struct ProvisioningEvidenceJson<'a> {
-            generation: &'a str,
-            evidence_digest: &'a str,
-        }
-
-        let launch_json = serde_json::to_vec(&DelegatedLaunchJson {
-            backend_name: BACKEND_NAME,
-            sandbox_id,
-            generation: &generation,
-            session_id: &session_id,
-            workload_identity: WorkloadIdentityJson {
-                uid,
-                gid,
-                supplementary_gids: Vec::new(),
-                source: "policy",
-                resource_digest: &resource_digest,
+        let launch_json = serde_json::to_vec(&serde_json::json!({
+            "backend_name": BACKEND_NAME,
+            "sandbox_id": sandbox_id,
+            "generation": generation,
+            "session_id": session_id,
+            "workload_identity": {
+                "uid": uid,
+                "gid": gid,
+                "supplementary_gids": Vec::<u32>::new(),
+                "source": "policy",
+                "resource_digest": resource_digest,
             },
-            tls: TlsClientJson {
-                server_name: &self.config.isolation_tls_server_name,
-                trust_anchor_pem: &self.config.isolation_tls_ca_pem,
+            "tls": {
+                "server_name": self.config.isolation_tls_server_name,
+                "trust_anchor_pem": self.config.isolation_tls_ca_pem,
             },
-            resource_claims: HashMap::new(),
-            provisioning_evidence: ProvisioningEvidenceJson {
-                generation: &generation,
-                evidence_digest: &evidence_digest,
+            "resource_claims": HashMap::<String, String>::new(),
+            "provisioning_evidence": {
+                "generation": generation,
+                "evidence_digest": evidence_digest,
             },
-        })
+        }))
         .map_err(|e| Status::internal(format!("serialize boundary-launch: {e}")))?;
         write_private_file(&boundary_launch_file, &launch_json)?;
 
@@ -350,7 +372,11 @@ impl DeltaboxComputeDriver {
             .env("OPENSHELL_SSH_SOCKET_PATH", &ssh_socket)
             .env(
                 "OPENSHELL_LOG_LEVEL",
-                if log_level.is_empty() { "info" } else { log_level },
+                if log_level.is_empty() {
+                    "info"
+                } else {
+                    log_level
+                },
             )
             .env("OPENSHELL_TELEMETRY_ENABLED", "false")
             .stdin(Stdio::null())
@@ -377,7 +403,7 @@ impl DeltaboxComputeDriver {
             boundary_id = %boundary_id,
             "launched host openshell-supervisor for deltabox sandbox"
         );
-        Ok((boundary_id, child))
+        Ok((boundary_id, short_sock_dir, child))
     }
 
     fn emit_upsert(&self, sandbox: &DriverSandbox) {
@@ -465,7 +491,13 @@ impl ComputeDriver for DeltaboxComputeDriver {
             gateway_manages_lifecycle: true,
             supports_sandbox_authentication: false,
             driver_reports_runtime_readiness: false,
-            resource_capabilities: Some(ResourceCapabilities::default()),
+            resource_capabilities: Some(ResourceCapabilities {
+                cpu: None,
+                memory: Some(MemoryResourceCapabilities {
+                    limit_supported: true,
+                }),
+                gpu: None,
+            }),
             rootfs_tar_staging_dir: String::new(),
             rootfs_tar_max_bytes: 0,
             extension: Some(PeerMetadata {
@@ -501,13 +533,23 @@ impl ComputeDriver for DeltaboxComputeDriver {
             .sandbox
             .ok_or_else(|| Status::invalid_argument("missing sandbox"))?;
         if let Some(spec) = &sb.spec {
-            if let Some(reg) = &spec.isolation_backend {
-                if !reg.name.is_empty() && reg.name != BACKEND_NAME {
-                    return Err(Status::invalid_argument(format!(
-                        "unsupported isolation backend '{}'; expected '{BACKEND_NAME}'",
-                        reg.name
-                    )));
-                }
+            if let Some(reg) = &spec.isolation_backend
+                && !reg.name.is_empty()
+                && reg.name != BACKEND_NAME
+            {
+                return Err(Status::invalid_argument(format!(
+                    "unsupported isolation backend '{}'; expected '{BACKEND_NAME}'",
+                    reg.name
+                )));
+            }
+            if let Some(limit) = spec
+                .template
+                .as_ref()
+                .and_then(|t| t.resources.as_ref())
+                .map(|r| r.memory_limit.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let _ = parse_memory_quantity(limit)?;
             }
         }
         Ok(Response::new(ValidateSandboxCreateResponse {}))
@@ -569,8 +611,17 @@ impl ComputeDriver for DeltaboxComputeDriver {
                 _ => None,
             });
 
+        let memory_limit_bytes = spec
+            .template
+            .as_ref()
+            .and_then(|t| t.resources.as_ref())
+            .map(|r| r.memory_limit.as_str())
+            .filter(|s| !s.is_empty())
+            .map(parse_memory_quantity)
+            .transpose()?;
+
         let sandbox_dir = self.config.state_dir.join("sandboxes").join(&sandbox_id);
-        let (instance_id, child) = self
+        let (instance_id, short_sock_dir, child) = self
             .launch_generation(
                 &sandbox_id,
                 &sb.name,
@@ -580,6 +631,7 @@ impl ComputeDriver for DeltaboxComputeDriver {
                 spec.tty,
                 spec.await_main_process_attachment,
                 &spec.log_level,
+                memory_limit_bytes,
                 iso_socket,
             )
             .await?;
@@ -587,15 +639,18 @@ impl ComputeDriver for DeltaboxComputeDriver {
         sb.status = Some(ready_status(&sb.name, &instance_id));
         let runtime_identity = format!("deltabox:{sandbox_id}");
 
-        self.sandboxes.write().await.insert(
-            sandbox_id.clone(),
-            ManagedSandbox {
-                sandbox: sb.clone(),
-                runtime_identity: runtime_identity.clone(),
-                sandbox_dir,
-                supervisor_child: Some(child),
-            },
-        );
+        let managed = ManagedSandbox {
+            sandbox: sb.clone(),
+            runtime_identity: runtime_identity.clone(),
+            sandbox_dir,
+            short_sock_dir,
+            supervisor_child: Some(child),
+        };
+        managed.persist();
+        self.sandboxes
+            .write()
+            .await
+            .insert(sandbox_id.clone(), managed);
         self.emit_upsert(&sb);
 
         Ok(Response::new(CreateSandboxResponse { runtime_identity }))
@@ -610,6 +665,7 @@ impl ComputeDriver for DeltaboxComputeDriver {
         let mut guard = self.sandboxes.write().await;
         if let Some(managed) = guard.get_mut(&req.sandbox_id) {
             managed.stop_supervisor();
+            let _ = std::fs::remove_dir_all(&managed.short_sock_dir);
             let instance_id = managed
                 .sandbox
                 .status
@@ -617,7 +673,7 @@ impl ComputeDriver for DeltaboxComputeDriver {
                 .map(|s| s.instance_id.clone())
                 .unwrap_or_default();
             managed.sandbox.status = Some(stopped_status(&managed.sandbox.name, &instance_id));
-            self.emit_upsert(&managed.sandbox);
+            managed.persist();
         }
         Ok(Response::new(StopSandboxResponse {}))
     }
@@ -627,12 +683,20 @@ impl ComputeDriver for DeltaboxComputeDriver {
         request: Request<StartSandboxRequest>,
     ) -> Result<Response<StartSandboxResponse>, Status> {
         let req = request.into_inner();
-        let (sandbox_name, sandbox_dir, command, tty, await_att, log_level) = {
+        let (sandbox_name, sandbox_dir, command, tty, await_att, log_level, memory_limit_bytes) = {
             let guard = self.sandboxes.read().await;
             let managed = guard.get(&req.sandbox_id).ok_or_else(|| {
                 Status::not_found(format!("sandbox {} not found", req.sandbox_id))
             })?;
             let spec = managed.sandbox.spec.clone().unwrap_or_default();
+            let mem = spec
+                .template
+                .as_ref()
+                .and_then(|t| t.resources.as_ref())
+                .map(|r| r.memory_limit.as_str())
+                .filter(|s| !s.is_empty())
+                .map(parse_memory_quantity)
+                .transpose()?;
             (
                 managed.sandbox.name.clone(),
                 managed.sandbox_dir.clone(),
@@ -640,6 +704,7 @@ impl ComputeDriver for DeltaboxComputeDriver {
                 spec.tty,
                 spec.await_main_process_attachment,
                 spec.log_level,
+                mem,
             )
         };
 
@@ -653,7 +718,7 @@ impl ComputeDriver for DeltaboxComputeDriver {
                 _ => None,
             });
 
-        let (instance_id, child) = self
+        let (instance_id, short_sock_dir, child) = self
             .launch_generation(
                 &req.sandbox_id,
                 &sandbox_name,
@@ -663,6 +728,7 @@ impl ComputeDriver for DeltaboxComputeDriver {
                 tty,
                 await_att,
                 &log_level,
+                memory_limit_bytes,
                 iso_socket,
             )
             .await?;
@@ -672,8 +738,10 @@ impl ComputeDriver for DeltaboxComputeDriver {
             .get_mut(&req.sandbox_id)
             .ok_or_else(|| Status::not_found("sandbox removed during start"))?;
         managed.stop_supervisor();
+        managed.short_sock_dir = short_sock_dir;
         managed.supervisor_child = Some(child);
         managed.sandbox.status = Some(ready_status(&sandbox_name, &instance_id));
+        managed.persist();
         let runtime_identity = managed.runtime_identity.clone();
         self.emit_upsert(&managed.sandbox);
 
@@ -695,9 +763,10 @@ impl ComputeDriver for DeltaboxComputeDriver {
     ) -> Result<Response<DeleteSandboxResponse>, Status> {
         let req = request.into_inner();
         self.registry.remove_by_sandbox(&req.sandbox_id).await;
-        let existed = if let Some(mut managed) = self.sandboxes.write().await.remove(&req.sandbox_id)
-        {
+        let removed = self.sandboxes.write().await.remove(&req.sandbox_id);
+        let existed = if let Some(mut managed) = removed {
             managed.stop_supervisor();
+            let _ = std::fs::remove_dir_all(&managed.short_sock_dir);
             let _ = std::fs::remove_dir_all(&managed.sandbox_dir);
             self.emit_deleted(&req.sandbox_id);
             true
@@ -781,4 +850,148 @@ pub async fn serve_uds(socket_path: PathBuf, driver: DeltaboxComputeDriver) -> R
         .serve_with_incoming(UnixListenerStream::new(listener))
         .await?;
     Ok(())
+}
+
+/// Parse a Kubernetes-style memory quantity string (e.g. `"512Mi"`, `"4Gi"`, `"1000M"`, `"65536"`)
+/// into bytes.
+#[allow(clippy::result_large_err)]
+fn parse_memory_quantity(raw: &str) -> Result<u64, Status> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Status::invalid_argument("empty memory quantity"));
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num_str = &trimmed[..split];
+    let suffix = &trimmed[split..];
+    let base: u64 = num_str
+        .parse()
+        .map_err(|_| Status::invalid_argument(format!("invalid memory quantity '{raw}'")))?;
+    let multiplier: u64 = match suffix {
+        "" => 1,
+        "Ki" => 1024,
+        "Mi" => 1024 * 1024,
+        "Gi" => 1024 * 1024 * 1024,
+        "Ti" => 1024 * 1024 * 1024 * 1024,
+        "K" | "k" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        "T" => 1_000_000_000_000,
+        _ => {
+            return Err(Status::invalid_argument(format!(
+                "unsupported memory quantity suffix in '{raw}'"
+            )));
+        }
+    };
+    let bytes = base
+        .checked_mul(multiplier)
+        .ok_or_else(|| Status::invalid_argument(format!("memory quantity overflow in '{raw}'")))?;
+    if bytes == 0 {
+        return Err(Status::invalid_argument(
+            "memory limit must be greater than zero",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn load_persisted_sandboxes(state_dir: &Path) -> HashMap<String, ManagedSandbox> {
+    let mut out = HashMap::new();
+    let sandboxes_dir = state_dir.join("sandboxes");
+    let Ok(entries) = std::fs::read_dir(&sandboxes_dir) else {
+        return out;
+    };
+
+    #[allow(unsafe_code)]
+    // SAFETY: `geteuid` is a thread-safe POSIX syscall with no preconditions.
+    let uid = unsafe { libc::geteuid() };
+
+    for entry in entries.flatten() {
+        let sandbox_dir = entry.path();
+        if !sandbox_dir.is_dir() {
+            continue;
+        }
+        let meta_path = sandbox_dir.join("sandbox.json");
+        let Ok(bytes) = std::fs::read(&meta_path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<PersistedSandbox>(&bytes) else {
+            warn!(path = %meta_path.display(), "ignoring unreadable persisted sandbox.json");
+            continue;
+        };
+
+        let alive = record.supervisor_pid.is_some_and(|pid| {
+            i32::try_from(pid).is_ok_and(|p| {
+                #[allow(unsafe_code)]
+                // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+                unsafe {
+                    libc::kill(p, 0) == 0
+                }
+            })
+        });
+
+        let status = if alive {
+            ready_status(&record.name, &record.instance_id)
+        } else {
+            stopped_status(&record.name, &record.instance_id)
+        };
+        let template = if record.memory_limit.is_empty() {
+            None
+        } else {
+            Some(DriverSandboxTemplate {
+                resources: Some(DriverResourceRequirements {
+                    memory_limit: record.memory_limit,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let sandbox = DriverSandbox {
+            id: record.id.clone(),
+            name: record.name,
+            namespace: record.namespace,
+            workspace: record.workspace,
+            spec: Some(DriverSandboxSpec {
+                command: record.command,
+                tty: record.tty,
+                await_main_process_attachment: record.await_main_process_attachment,
+                log_level: record.log_level,
+                template,
+                ..Default::default()
+            }),
+            status: Some(status),
+        };
+        let short_id = &record.id[..record.id.len().min(12)];
+        let short_sock_dir = PathBuf::from(format!("/tmp/dbx-{uid}/{short_id}"));
+        out.insert(
+            record.id,
+            ManagedSandbox {
+                sandbox,
+                runtime_identity: record.runtime_identity,
+                sandbox_dir,
+                short_sock_dir,
+                supervisor_child: None,
+            },
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kubernetes_memory_quantities() {
+        assert_eq!(parse_memory_quantity("512Mi").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(
+            parse_memory_quantity("4Gi").unwrap(),
+            4 * 1024 * 1024 * 1024
+        );
+        assert_eq!(parse_memory_quantity("1000M").unwrap(), 1_000_000_000);
+        assert_eq!(parse_memory_quantity("65536").unwrap(), 65536);
+        assert!(parse_memory_quantity("0").is_err());
+        assert!(parse_memory_quantity("128Xi").is_err());
+        assert!(parse_memory_quantity("").is_err());
+    }
 }

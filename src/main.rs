@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `openshell-deltabox` — external macOS Seatbelt compute driver and isolation
-//! backend for OpenShell.
+//! backend for `OpenShell`.
 
 mod auth;
 mod compute_driver;
@@ -11,6 +11,7 @@ mod net_proxy;
 mod proto;
 mod pty;
 mod seatbelt;
+mod sftp;
 
 use std::path::PathBuf;
 
@@ -38,21 +39,25 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Serve both the ComputeDriver UDS and the TLS 1.3 IsolationBackend UDS.
+    /// Serve both the `ComputeDriver` UDS and the TLS 1.3 `IsolationBackend` UDS.
     Serve(ServeArgs),
 }
 
 #[derive(clap::Args, Debug)]
 struct ServeArgs {
-    /// Driver name reported to OpenShell gateway (must match gateway.toml).
-    #[arg(long, default_value = "deltabox", env = "OPENSHELL_DELTABOX_DRIVER_NAME")]
+    /// Driver name reported to `OpenShell` gateway (must match gateway.toml).
+    #[arg(
+        long,
+        default_value = "deltabox",
+        env = "OPENSHELL_DELTABOX_DRIVER_NAME"
+    )]
     driver_name: String,
 
-    /// Unix socket path for the ComputeDriver gRPC service.
+    /// Unix socket path for the `ComputeDriver` gRPC service.
     #[arg(long, env = "OPENSHELL_DELTABOX_COMPUTE_SOCKET")]
     compute_socket: PathBuf,
 
-    /// Unix socket path for the TLS 1.3 IsolationBackend + SandboxProtocol service.
+    /// Unix socket path for the TLS 1.3 `IsolationBackend` + `SandboxProtocol` service.
     #[arg(long, env = "OPENSHELL_DELTABOX_ISOLATION_SOCKET")]
     isolation_socket: PathBuf,
 
@@ -61,11 +66,19 @@ struct ServeArgs {
     state_dir: PathBuf,
 
     /// Path to the `openshell-supervisor` binary to launch per sandbox.
-    #[arg(long, default_value = "openshell-supervisor", env = "OPENSHELL_SUPERVISOR_BIN")]
+    #[arg(
+        long,
+        default_value = "openshell-supervisor",
+        env = "OPENSHELL_SUPERVISOR_BIN"
+    )]
     supervisor_bin: PathBuf,
 
-    /// OpenShell gateway gRPC endpoint passed to each launched supervisor.
-    #[arg(long, default_value = "http://127.0.0.1:8080", env = "OPENSHELL_GATEWAY_ENDPOINT")]
+    /// `OpenShell` gateway gRPC endpoint passed to each launched supervisor.
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8080",
+        env = "OPENSHELL_GATEWAY_ENDPOINT"
+    )]
     gateway_endpoint: String,
 
     /// Optional gateway TLS CA certificate file passed to each supervisor.
