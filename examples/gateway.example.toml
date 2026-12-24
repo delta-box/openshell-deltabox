@@ -1,0 +1,16 @@
+[openshell]
+version = 2
+
+[openshell.gateway]
+compute_driver = "deltabox"
+
+[openshell.gateway.auth]
+allow_unauthenticated_users = true
+
+[openshell.drivers.deltabox]
+socket_path = "/tmp/openshell-deltabox/compute.sock"
+isolation_backend = "deltabox"
+
+[[openshell.supervisor.isolation_backends]]
+name = "deltabox"
+endpoint = { kind = "unix", socket_path = "/tmp/openshell-deltabox/iso.sock" }
