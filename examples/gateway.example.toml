@@ -1,0 +1,22 @@
+[openshell]
+version = 2
+
+[openshell.gateway]
+compute_driver = "deltabox"
+
+[openshell.gateway.auth]
+allow_unauthenticated_users = true
+
+[openshell.gateway.gateway_jwt]
+signing_key_path = "/tmp/openshell-deltabox/tls/jwt/signing.pem"
+public_key_path = "/tmp/openshell-deltabox/tls/jwt/public.pem"
+kid_path = "/tmp/openshell-deltabox/tls/jwt/kid"
+gateway_id = "deltabox-local-gw"
+
+[openshell.drivers.deltabox]
+socket_path = "/tmp/openshell-deltabox/compute.sock"
+isolation_backend = "deltabox"
+
+[[openshell.supervisor.isolation_backends]]
+name = "deltabox"
+endpoint = { kind = "unix", socket_path = "/tmp/openshell-deltabox/iso.sock" }
