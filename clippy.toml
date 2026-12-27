@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+
+disallowed-methods = [
+  { path = "tokio::net::TcpStream::connect", reason = "use crate::net_proxy::connect_tcp_nodelay_best_effort so Nagle is disabled on the dialed stream" },
+  { path = "std::net::TcpStream::connect", reason = "disable Nagle on dialed TCP streams" },
+]
