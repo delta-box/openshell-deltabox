@@ -19,10 +19,21 @@ brew install delta-box/tap/openshell-deltabox
 openshell-deltabox install
 ```
 
-3. Use OpenShell normally:
+3. Verify and try a sandbox:
 
 ```shell
-openshell sandbox create -- /bin/zsh
+# Confirm the gateway is using deltabox
+openshell gateway info
+
+# Start an interactive macOS Seatbelt sandbox
+openshell sandbox create --name demo -- /bin/zsh
+```
+
+Inside the sandbox, you can quickly verify isolation:
+
+```shell
+ls /Users/$USER/.ssh         # blocked by Seatbelt (Operation not permitted)
+curl -i http://example.com   # blocked by OpenShell OPA policy (403 Forbidden)
 ```
 
 Check status or switch back to your previous driver anytime:
