@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+      openshell_version:
+        description: "Upstream OpenShell release tag for openshell-supervisor (e.g. v0.1.14)"
+        required: false
+        default: "v0.1.14"
+
+permissions:
+  contents: write
+
+env:
+  OPENSHELL_VERSION: ${{ inputs.openshell_version || 'v0.1.14' }}
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout openshell-deltabox
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain and protoc
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          brew install protobuf
+
+      - name: Build openshell-deltabox (aarch64-apple-darwin)
+        run: cargo build --release --locked
+
+      - name: Checkout and build openshell-supervisor (${{ env.OPENSHELL_VERSION }})
+        run: |
+          ver="${OPENSHELL_VERSION#v}"
+          git clone --depth 1 --branch "${OPENSHELL_VERSION}" https://github.com/ai-openshell/openshell.git /tmp/openshell-src
+          sed -i '' "s/^version = \"0\\.0\\.0\"$/version = \"${ver}\"/" /tmp/openshell-src/Cargo.toml
+          cargo build --release --manifest-path /tmp/openshell-src/Cargo.toml -p openshell-supervisor
+          /tmp/openshell-src/target/release/openshell-supervisor --version
+
+      - name: Package release tarball and checksum
+        run: |
+          stage="/tmp/dist-stage"
+          mkdir -p "${stage}"
+          cp target/release/openshell-deltabox "${stage}/"
+          cp /tmp/openshell-src/target/release/openshell-supervisor "${stage}/"
+          cp README.md "${stage}/"
+          tar -C "${stage}" -czf openshell-deltabox-aarch64-apple-darwin.tar.gz \
+            openshell-deltabox openshell-supervisor README.md
+          shasum -a 256 openshell-deltabox-aarch64-apple-darwin.tar.gz > openshell-deltabox-checksums-sha256.txt
+          cat openshell-deltabox-checksums-sha256.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+          fi
+          gh release create "${tag}" \
+            openshell-deltabox-aarch64-apple-darwin.tar.gz \
+            openshell-deltabox-checksums-sha256.txt \
+            --title "openshell-deltabox ${tag} (OpenShell ${OPENSHELL_VERSION})" \
+            --notes "macOS Apple Silicon release of openshell-deltabox bundled with openshell-supervisor ${OPENSHELL_VERSION}." \
+            --verify-tag || \
+          gh release upload "${tag}" \
+            openshell-deltabox-aarch64-apple-darwin.tar.gz \
+            openshell-deltabox-checksums-sha256.txt \
+            --clobber

@@ -41,6 +41,7 @@ tonic-prost-build = "0.14"
 
 [dev-dependencies]
 tempfile = "3"
+toml = "0.9"
 
 [lints.rust]
 unsafe_code = "warn"
