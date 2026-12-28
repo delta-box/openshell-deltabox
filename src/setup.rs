@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `install` / `uninstall`: register the driver with the Homebrew-managed
-//! `OpenShell` gateway through a `gateway.d` drop-in and a per-user launchd agent.
+//! `install` / `uninstall` / `status`: register the driver with a local
+//! `OpenShell` gateway (either Homebrew `openshell-gateway` or Desktop
+//! `openshelld`) through a `gateway.d` drop-in and a per-user launchd agent.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -9,15 +10,28 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 
 use crate::isolation_backend::BACKEND_NAME;
 
 const LAUNCHD_LABEL: &str = "io.github.delta-box.openshell-deltabox";
 const DROP_IN_NAME: &str = "50-deltabox.toml";
-/// Port and CLI registration name used by the official Homebrew formula.
+/// Default local gateway endpoint and CLI registration name.
 const LOCAL_GATEWAY_ENDPOINT: &str = "https://localhost:17670";
 const LOCAL_GATEWAY_NAME: &str = "openshell";
 const READY_TIMEOUT: Duration = Duration::from_mins(1);
+
+/// Which local `OpenShell` gateway host to integrate with.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum GatewayHostArg {
+    /// Auto-detect Homebrew `openshell-gateway` or Desktop `openshelld`.
+    #[default]
+    Auto,
+    /// Official Homebrew `openshell-gateway` service.
+    Homebrew,
+    /// `OpenShell` Desktop `openshelld` daemon.
+    Desktop,
+}
 
 /// Per-user file layout shared by `serve` defaults and `install`.
 pub struct Layout {
@@ -29,12 +43,7 @@ pub struct Layout {
 
 impl Layout {
     pub fn for_current_user() -> Result<Self> {
-        let state_dir = std::env::var_os("XDG_STATE_HOME")
-            .map_or_else(
-                || home_dir().map(|h| h.join(".local/state")),
-                |p| Ok(p.into()),
-            )?
-            .join("openshell-deltabox");
+        let state_dir = xdg_state_home()?.join("openshell-deltabox");
         // The compute driver denies the workload access to `<state>/sockets`.
         let sockets = state_dir.join("sockets");
         Ok(Self {
@@ -46,26 +55,42 @@ impl Layout {
     }
 }
 
-/// Paths owned by the official Homebrew `OpenShell` formula.
-struct Homebrew {
-    brew: PathBuf,
-    bin: PathBuf,
+#[derive(Clone, Debug)]
+enum HostKind {
+    Homebrew { brew: PathBuf },
+    Desktop { brew: Option<PathBuf> },
+}
+
+/// Discovered local `OpenShell` gateway host (Homebrew `openshell-gateway` or Desktop `openshelld`).
+#[derive(Clone, Debug)]
+struct GatewayHost {
+    kind: HostKind,
+    gateway_bin: PathBuf,
+    openshell_bin: PathBuf,
     tls_ca: PathBuf,
     drop_in_dir: PathBuf,
 }
 
-impl Homebrew {
-    fn discover() -> Result<Self> {
-        let brew = which("brew").context(
-            "Homebrew not found; install OpenShell first:\n  curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh",
-        )?;
+impl GatewayHost {
+    fn discover(target: GatewayHostArg) -> Result<Self> {
+        match target {
+            GatewayHostArg::Homebrew => Self::discover_homebrew(),
+            GatewayHostArg::Desktop => Self::discover_desktop(),
+            GatewayHostArg::Auto => Self::discover_homebrew()
+                .or_else(|_| Self::discover_desktop())
+                .context(
+                    "neither Homebrew `openshell-gateway` nor Desktop `openshelld` was found; install OpenShell first:\n  curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=v0.1.14 sh",
+                ),
+        }
+    }
+
+    fn discover_homebrew() -> Result<Self> {
+        let brew = which("brew").context("Homebrew not found")?;
         let prefix = PathBuf::from(capture(Command::new(&brew).arg("--prefix"))?.trim());
         let bin = prefix.join("bin");
-        if !bin.join("openshell-gateway").is_file() {
-            bail!(
-                "openshell-gateway not found in {}; install OpenShell first:\n  curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh",
-                bin.display()
-            );
+        let gateway_bin = bin.join("openshell-gateway");
+        if !gateway_bin.is_file() {
+            bail!("openshell-gateway not found in {}", bin.display());
         }
         // The formula's service runs the XDG config when present, otherwise the
         // prefix config; the gateway reads `gateway.d` beside that base file.
@@ -80,28 +105,88 @@ impl Homebrew {
             .context("gateway config has no parent directory")?
             .join("gateway.d");
         Ok(Self {
+            kind: HostKind::Homebrew { brew },
+            gateway_bin,
+            openshell_bin: bin.join("openshell"),
             tls_ca: prefix.join("var/openshell/tls/ca.crt"),
-            brew,
-            bin,
             drop_in_dir,
         })
     }
 
-    fn restart_gateway(&self) -> Result<()> {
-        run(Command::new(&self.brew).args(["services", "restart", "openshell"]))
+    fn discover_desktop() -> Result<Self> {
+        let gateway_bin = which("openshelld").context("openshelld not found on PATH")?;
+        let openshell_bin = which("openshell").unwrap_or_else(|| PathBuf::from("openshell"));
+        let tls_ca = desktop_tls_ca_path()?;
+        let drop_in_dir = desktop_drop_in_dir()?;
+        Ok(Self {
+            kind: HostKind::Desktop {
+                brew: which("brew"),
+            },
+            gateway_bin,
+            openshell_bin,
+            tls_ca,
+            drop_in_dir,
+        })
+    }
+
+    fn label(&self) -> &'static str {
+        match self.kind {
+            HostKind::Homebrew { .. } => "homebrew (openshell-gateway)",
+            HostKind::Desktop { .. } => "desktop (openshelld)",
+        }
+    }
+
+    /// Restart the host gateway service when managed; returns `true` if a
+    /// managed service was restarted, or `false` if the user runs `openshelld` manually.
+    fn restart_gateway(&self) -> Result<bool> {
+        match &self.kind {
+            HostKind::Homebrew { brew } => {
+                run(Command::new(brew).args(["services", "restart", "openshell"]))?;
+                Ok(true)
+            }
+            HostKind::Desktop { brew } => {
+                if let Some(brew) = brew
+                    && let Ok(list) = capture(Command::new(brew).args(["services", "list"]))
+                {
+                    for svc in ["openshell-desktop", "openshelld", "openshell"] {
+                        if list
+                            .lines()
+                            .any(|line| line.split_whitespace().next() == Some(svc))
+                        {
+                            run(Command::new(brew).args(["services", "restart", svc]))?;
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+        }
     }
 
     fn openshell(&self) -> Command {
-        Command::new(self.bin.join("openshell"))
+        Command::new(&self.openshell_bin)
     }
 }
 
-pub fn install() -> Result<()> {
-    let brew = Homebrew::discover()?;
+fn desktop_tls_ca_path() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("OPENSHELL_LOCAL_TLS_DIR")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir).join("ca.crt"));
+    }
+    Ok(xdg_state_home()?.join("openshell/tls/ca.crt"))
+}
+
+fn desktop_drop_in_dir() -> Result<PathBuf> {
+    Ok(config_home()?.join("openshell/gateway.d"))
+}
+
+pub fn install(target: GatewayHostArg) -> Result<()> {
+    let host = GatewayHost::discover(target)?;
     let layout = Layout::for_current_user()?;
     let exe = std::env::current_exe().context("resolve openshell-deltabox path")?;
     let supervisor = supervisor_bin();
-    check_versions(&brew, &supervisor)?;
+    warn_if_version_mismatch(&host, &supervisor)?;
 
     std::fs::create_dir_all(layout.compute_socket.parent().unwrap_or(&layout.state_dir))
         .with_context(|| format!("create {}", layout.state_dir.display()))?;
@@ -109,7 +194,7 @@ pub fn install() -> Result<()> {
     let plist = launch_agent_path()?;
     write_file(
         &plist,
-        &render_plist(&exe, &supervisor, &brew.tls_ca, &layout),
+        &render_plist(&exe, &supervisor, &host.tls_ca, &layout),
     )?;
     let _ = launchctl(&["bootout", &launchd_target()]);
     launchctl(&["bootstrap", &launchd_domain(), &plist.to_string_lossy()])?;
@@ -117,30 +202,38 @@ pub fn install() -> Result<()> {
         .with_context(|| format!("driver did not start; see {}", layout.log_file.display()))?;
 
     write_file(
-        &brew.drop_in_dir.join(DROP_IN_NAME),
+        &host.drop_in_dir.join(DROP_IN_NAME),
         &render_drop_in(&layout),
     )?;
-    brew.restart_gateway()?;
-    ensure_cli_gateway(&brew)?;
-    wait_for(|| gateway_uses_deltabox(&brew)).context(
-        "gateway did not activate the deltabox driver; see `brew services info openshell`",
-    )?;
-
-    println!(
-        "openshell-deltabox is installed.\n\nTry it:\n  openshell sandbox create -- /bin/zsh\n\nLogs: {}",
-        layout.log_file.display()
-    );
+    let restarted = host.restart_gateway()?;
+    if restarted {
+        ensure_cli_gateway(&host)?;
+        wait_for(|| gateway_uses_deltabox(&host))
+            .context("gateway did not activate the deltabox driver; check gateway logs")?;
+        println!(
+            "openshell-deltabox is installed ({}).\n\nTry it:\n  openshell sandbox create -- /bin/zsh\n\nLogs: {}",
+            host.label(),
+            layout.log_file.display()
+        );
+    } else {
+        println!(
+            "openshell-deltabox is configured for {}.\nRestart `openshelld` to load {}, then run:\n  openshell gateway info\n  openshell sandbox create -- /bin/zsh\n\nLogs: {}",
+            host.label(),
+            host.drop_in_dir.join(DROP_IN_NAME).display(),
+            layout.log_file.display()
+        );
+    }
     Ok(())
 }
 
-pub fn uninstall() -> Result<()> {
-    let brew = Homebrew::discover()?;
+pub fn uninstall(target: GatewayHostArg) -> Result<()> {
+    let host = GatewayHost::discover(target)?;
     let layout = Layout::for_current_user()?;
-    let drop_in = brew.drop_in_dir.join(DROP_IN_NAME);
+    let drop_in = host.drop_in_dir.join(DROP_IN_NAME);
     if drop_in.exists() {
         std::fs::remove_file(&drop_in).with_context(|| format!("remove {}", drop_in.display()))?;
     }
-    brew.restart_gateway()?;
+    let _ = host.restart_gateway();
     let _ = launchctl(&["bootout", &launchd_target()]);
     let _ = std::fs::remove_file(&layout.compute_socket);
     let _ = std::fs::remove_file(&layout.isolation_socket);
@@ -155,7 +248,7 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
-pub fn status() -> Result<()> {
+pub fn status(target: GatewayHostArg) -> Result<()> {
     let layout = Layout::for_current_user()?;
     let plist = launch_agent_path()?;
     let agent_loaded = Command::new("/bin/launchctl")
@@ -174,9 +267,10 @@ pub fn status() -> Result<()> {
         if sockets_ready { "ready" } else { "missing" },
         layout.state_dir.join("sockets").display()
     );
-    match Homebrew::discover() {
-        Ok(brew) => {
-            let drop_in = brew.drop_in_dir.join(DROP_IN_NAME);
+    match GatewayHost::discover(target) {
+        Ok(host) => {
+            let drop_in = host.drop_in_dir.join(DROP_IN_NAME);
+            println!("Host:        {}", host.label());
             println!(
                 "Drop-in:     {} ({})",
                 if drop_in.is_file() {
@@ -188,7 +282,7 @@ pub fn status() -> Result<()> {
             );
             println!(
                 "Gateway:     {}",
-                if gateway_uses_deltabox(&brew) {
+                if gateway_uses_deltabox(&host) {
                     "active (deltabox)"
                 } else {
                     "not using deltabox"
@@ -212,15 +306,17 @@ pub fn supervisor_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("openshell-supervisor"))
 }
 
-/// The supervisor speaks the gateway's session protocol, so both must come
-/// from the same `OpenShell` release.
-fn check_versions(brew: &Homebrew, supervisor: &Path) -> Result<()> {
-    let gateway = version_of(Command::new(brew.bin.join("openshell-gateway")).arg("--version"))?;
+/// Verify `openshell-supervisor` is runnable and warn (non-fatal) if its version
+/// differs from the detected gateway binary.
+fn warn_if_version_mismatch(host: &GatewayHost, supervisor: &Path) -> Result<()> {
     let supervisor_version = version_of(Command::new(supervisor).arg("--version"))
         .with_context(|| format!("run {} --version", supervisor.display()))?;
-    if gateway != supervisor_version {
-        bail!(
-            "OpenShell gateway is {gateway} but the bundled openshell-supervisor is {supervisor_version}; install the openshell-deltabox release built for OpenShell {gateway}"
+    if let Ok(gateway_version) = version_of(Command::new(&host.gateway_bin).arg("--version"))
+        && gateway_version != supervisor_version
+    {
+        eprintln!(
+            "warning: {} reports version {gateway_version} while openshell-supervisor is {supervisor_version}; continuing anyway",
+            host.gateway_bin.display()
         );
     }
     Ok(())
@@ -234,13 +330,13 @@ fn version_of(cmd: &mut Command) -> Result<String> {
         .with_context(|| format!("unexpected version output: {out}"))
 }
 
-fn ensure_cli_gateway(brew: &Homebrew) -> Result<()> {
-    let listed = capture(brew.openshell().args(["gateway", "list"]))?;
+fn ensure_cli_gateway(host: &GatewayHost) -> Result<()> {
+    let listed = capture(host.openshell().args(["gateway", "list"]))?;
     if !listed
         .split_whitespace()
         .any(|word| word == LOCAL_GATEWAY_NAME)
     {
-        run(brew.openshell().args([
+        run(host.openshell().args([
             "gateway",
             "add",
             LOCAL_GATEWAY_ENDPOINT,
@@ -249,13 +345,13 @@ fn ensure_cli_gateway(brew: &Homebrew) -> Result<()> {
             LOCAL_GATEWAY_NAME,
         ]))?;
     }
-    run(brew
+    run(host
         .openshell()
         .args(["gateway", "select", LOCAL_GATEWAY_NAME]))
 }
 
-fn gateway_uses_deltabox(brew: &Homebrew) -> bool {
-    brew.openshell()
+fn gateway_uses_deltabox(host: &GatewayHost) -> bool {
+    host.openshell()
         .args(["gateway", "info"])
         .output()
         .is_ok_and(|out| {
@@ -417,6 +513,13 @@ fn config_home() -> Result<PathBuf> {
         .map_or_else(|| home_dir().map(|h| h.join(".config")), |p| Ok(p.into()))
 }
 
+fn xdg_state_home() -> Result<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME").map_or_else(
+        || home_dir().map(|h| h.join(".local/state")),
+        |p| Ok(p.into()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +567,13 @@ mod tests {
         assert!(plist.contains("<string>/opt/homebrew/bin/openshell-supervisor</string>"));
         assert!(plist.contains("<string>/opt/homebrew/var/openshell/tls/ca.crt</string>"));
         assert!(plist.contains(LAUNCHD_LABEL));
+    }
+
+    #[test]
+    fn desktop_paths_follow_xdg_conventions() {
+        let ca = desktop_tls_ca_path().unwrap();
+        assert!(ca.ends_with("ca.crt"));
+        let drop_in = desktop_drop_in_dir().unwrap();
+        assert!(drop_in.ends_with("openshell/gateway.d"));
     }
 }

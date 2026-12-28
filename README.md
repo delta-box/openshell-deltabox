@@ -9,7 +9,7 @@ Run OpenShell sandboxes directly on Apple Silicon macOS with sub-second startup 
 1. Install [OpenShell](https://github.com/ai-openshell/openshell) on macOS (if not already installed):
 
 ```shell
-curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | sh
+curl -LsSf https://raw.githubusercontent.com/ai-openshell/openshell/main/install.sh | OPENSHELL_VERSION=v0.1.14 sh
 ```
 
 2. Install `openshell-deltabox` (includes the matching macOS `openshell-supervisor`):
@@ -45,17 +45,17 @@ openshell-deltabox uninstall
 
 ## How It Works
 
-`openshell-deltabox install` integrates with the Homebrew-managed OpenShell gateway without modifying OpenShell itself:
+`openshell-deltabox install` integrates with either the Homebrew `openshell-gateway` or OpenShell Desktop's `openshelld` (auto-detected, or selectable via `--gateway-host homebrew|desktop`) without modifying OpenShell itself:
 
 1. Registers a per-user `launchd` agent (`~/Library/LaunchAgents/io.github.delta-box.openshell-deltabox.plist`) running `openshell-deltabox serve`.
-2. Writes a drop-in config (`gateway.d/50-deltabox.toml`) next to the active OpenShell `gateway.toml` selecting `compute_driver = "deltabox"` and registering the TLS 1.3 `IsolationBackend` socket.
-3. Restarts the Homebrew `openshell` gateway service and verifies `openshell gateway info` reports `deltabox`.
+2. Writes a drop-in config (`gateway.d/50-deltabox.toml`) next to the active `gateway.toml` (or `~/.config/openshell/gateway.d/50-deltabox.toml` for `openshelld`) selecting `compute_driver = "deltabox"` and registering the TLS 1.3 `IsolationBackend` socket.
+3. Restarts the managed gateway service and verifies `openshell gateway info` reports `deltabox`.
 
 > **Note:** OpenShell's gateway uses one compute driver at a time. While `deltabox` is installed, sandboxes run with macOS Seatbelt instead of Docker/Podman/VM. Run `openshell-deltabox uninstall` to restore the default driver (sandbox workspaces under `~/.local/state/openshell-deltabox` are preserved).
 
 ## Version Compatibility
 
-Each `openshell-deltabox` release bundles a macOS `openshell-supervisor` built from a matching OpenShell release tag (`v0.1.14` for `v0.1.0`). `openshell-deltabox install` verifies that `openshell-gateway --version` matches the bundled `openshell-supervisor --version` before making changes.
+Each `openshell-deltabox` release bundles a macOS `openshell-supervisor` built from an OpenShell release tag (`v0.1.14` for `v0.1.0`). If your installed `openshell-gateway` or `openshelld` reports a different version, `openshell-deltabox install` prints a non-blocking warning and proceeds.
 
 ## Build From Source
 

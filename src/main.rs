@@ -26,7 +26,7 @@ use crate::compute_driver::{
     ComputeDriverConfig, DEFAULT_ADMISSION_POLICY_ACK, DeltaboxComputeDriver,
 };
 use crate::isolation_backend::{BoundaryRegistry, DeltaboxIsolationBackend};
-use crate::setup::Layout;
+use crate::setup::{GatewayHostArg, Layout};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -43,12 +43,24 @@ struct Cli {
 enum Command {
     /// Serve both the `ComputeDriver` UDS and the TLS 1.3 `IsolationBackend` UDS.
     Serve(Box<ServeArgs>),
-    /// Run the driver as a login service and make the Homebrew `OpenShell` gateway use it.
-    Install,
+    /// Run the driver as a login service and register it with the local `OpenShell` gateway.
+    Install {
+        /// Local gateway host type (`auto`, `homebrew`, or `desktop` for `openshelld`).
+        #[arg(long, value_enum, default_value_t = GatewayHostArg::Auto)]
+        gateway_host: GatewayHostArg,
+    },
     /// Remove the login service and restore the gateway's default driver.
-    Uninstall,
+    Uninstall {
+        /// Local gateway host type (`auto`, `homebrew`, or `desktop` for `openshelld`).
+        #[arg(long, value_enum, default_value_t = GatewayHostArg::Auto)]
+        gateway_host: GatewayHostArg,
+    },
     /// Show the status of the `openshell-deltabox` service and gateway drop-in.
-    Status,
+    Status {
+        /// Local gateway host type (`auto`, `homebrew`, or `desktop` for `openshelld`).
+        #[arg(long, value_enum, default_value_t = GatewayHostArg::Auto)]
+        gateway_host: GatewayHostArg,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -121,9 +133,9 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve(args) => run_serve(*args).await,
-        Command::Install => setup::install(),
-        Command::Uninstall => setup::uninstall(),
-        Command::Status => setup::status(),
+        Command::Install { gateway_host } => setup::install(gateway_host),
+        Command::Uninstall { gateway_host } => setup::uninstall(gateway_host),
+        Command::Status { gateway_host } => setup::status(gateway_host),
     }
 }
 
